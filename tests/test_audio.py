@@ -5,7 +5,7 @@ from app.audio.enhance import analyze, normalize, soft_limit
 from app.audio.pipeline import process_audio, warnings_for
 from app.audio.resample import StreamResampler, resample
 from app.audio.segmenter import Segmenter, cut_audio, single_cut
-from app.settings import normalize_processing, normalize_slicing, processing_from_preset
+from app.settings import normalize_processing, normalize_slicing, processing_from_preset, slicing_from_preset
 
 from .synth import SR, dictation, room, speech
 
@@ -64,10 +64,66 @@ def test_live_feed_gives_the_same_cuts_as_offline():
         assert abs(a.start - b.start) < SR * 0.1 and abs(a.end - b.end) < SR * 0.1
 
 
-def test_continuous_speech_is_split_at_max_length():
+def test_short_word_right_before_the_stop_becomes_the_last_segment():
+    # "тест" and a click on the stop button: the detector counts ~0.18 s of speech, below MIN_SPEECH_S.
+    x = np.concatenate([room(1), speech(3), room(3), speech(0.16, seed=5), room(0.4)])
+    seg = Segmenter(normalize_slicing({}))
+    live = seg.feed(x)
+    assert len(live) == 1  # the word has not been cut yet
+    tail = seg.flush()
+    assert [c.reason for c in tail] == ["end"]
+    word_at = 7.0 * SR
+    assert tail[0].start < word_at < tail[0].end
+    assert tail[0].speech_s < 0.25
+
+
+def test_short_burst_in_the_middle_of_a_session_is_still_dropped():
+    x = np.concatenate([room(1), speech(3), room(3), speech(0.16, seed=5), room(3), speech(3, seed=6), room(2)])
+    seg = Segmenter(normalize_slicing({}))
+    cuts = seg.feed(x) + seg.flush()
+    assert len(cuts) == 2
+
+
+def test_stop_after_a_split_adds_no_segment_without_speech():
+    # The split at max_len leaves an open segment holding nothing but the pause: there is no last word to save.
+    settings = normalize_slicing({"target_len_s": 10, "pause_ms": 1000, "hard_pause_ms": 1400})
+    seg = Segmenter(settings, max_len_s=20)
+    cuts = seg.feed(np.concatenate([room(1), speech(19), room(1)]))
+    assert [c.reason for c in cuts] == ["max_len"]
+    assert seg._open is not None and seg._open.speech_frames == 0
+    assert seg.flush() == []
+
+
+def test_user_settings_have_no_length_limit():
     x = np.concatenate([room(1), speech(60), room(1)])
-    settings = normalize_slicing({"max_len_s": 20, "target_len_s": 10})
-    cuts = cut_audio(x, settings)
+    for preset in ("short", "medium", "long"):
+        cuts = cut_audio(x, slicing_from_preset(preset))
+        assert len(cuts) == 1 and cuts[0].duration_s > 59.5
+
+
+def test_medium_and_long_cut_only_at_long_silence():
+    parts = [room(1), speech(4), room(5), speech(4, seed=2), room(12), speech(4, seed=3), room(23), speech(4, seed=4), room(1)]
+    x = np.concatenate(parts)
+    assert len(cut_audio(x, slicing_from_preset("short"))) == 4
+    medium = cut_audio(x, slicing_from_preset("medium"))
+    assert len(medium) == 3  # the 5 s pause stays inside a segment
+    assert abs(medium[1].pause_before_s - 12) < 0.6 and abs(medium[2].pause_before_s - 23) < 0.6
+    long = cut_audio(x, slicing_from_preset("long"))
+    assert len(long) == 2 and abs(long[1].pause_before_s - 23) < 0.6
+
+
+def test_pause_before_is_the_silence_between_speech_not_the_dropped_audio():
+    cuts = cut_audio(np.concatenate([room(1), speech(4), room(20), speech(4, seed=2), room(1)]), slicing_from_preset("medium"))
+    assert len(cuts) == 2
+    assert cuts[1].gap_before_s < 19.6  # padding on both sides is kept
+    assert abs(cuts[1].pause_before_s - 20) < 0.3
+
+
+def test_continuous_speech_is_split_at_max_length():
+    # Only the provider asks for this, to feed GigaAM pieces it can take.
+    x = np.concatenate([room(1), speech(60), room(1)])
+    settings = normalize_slicing({"target_len_s": 10})
+    cuts = cut_audio(x, settings, max_len_s=20)
     assert len(cuts) >= 3
     assert all(c.duration_s <= 20.3 for c in cuts)
     assert any(c.forced for c in cuts)

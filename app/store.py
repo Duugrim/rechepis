@@ -280,7 +280,7 @@ def get_recording(recording_id: str) -> dict[str, Any]:
     sessions = [get_session(recording_id, sid) for sid in _numeric_ids(path / "sessions")]
     return {
         "id": recording_id,
-        "path": str(path),
+        "path": str(path.resolve()),
         "meta": meta,
         "transcript": transcript,
         "sessions": sessions,
@@ -508,6 +508,7 @@ def add_segment(
             "duration_seconds": round(end_s - start_s, 3),
             "speech_s": cut.get("speech_s"),
             "gap_before_s": cut.get("gap_before_s", 0.0),
+            "pause_before_s": cut.get("pause_before_s"),
             "cut_reason": cut.get("reason", "pause"),
             "created_at": utc_now(),
             "processing": processing,
@@ -620,10 +621,23 @@ def set_transcript(
     return meta
 
 
+def session_paragraph_gap(session_meta: dict[str, Any], legacy_gap: float) -> float:
+    """Silence that starts a paragraph: part of the session's slicing; older sessions use the old global value."""
+    value = (session_meta.get("slicing") or {}).get("paragraph_gap_s")
+    return float(value) if isinstance(value, (int, float)) else float(legacy_gap)
+
+
+def pause_before(segment_meta: dict[str, Any]) -> float:
+    """How long the speaker was silent before this segment. Older segments only know the dropped audio."""
+    value = segment_meta.get("pause_before_s")
+    if isinstance(value, (int, float)):
+        return float(value)
+    return float(segment_meta.get("gap_before_s") or 0.0)
+
+
 def rebuild_transcripts(recording_id: str, session_id: str | None = None) -> str:
     """Re-derive transcript.txt of the segments, the sessions and the recording from the stored entries."""
-    cfg = load_config()
-    gap = cfg["paragraph_gap_s"]
+    legacy_gap = load_config()["paragraph_gap_s"]
     with rec_lock(recording_id):
         rpath = recording_dir(recording_id)
         session_texts: list[str] = []
@@ -632,6 +646,8 @@ def rebuild_transcripts(recording_id: str, session_id: str | None = None) -> str
             if session_id is not None and sid != session_id and (spath / "transcript.txt").exists():
                 session_texts.append((spath / "transcript.txt").read_text(encoding="utf-8").strip())
                 continue
+            smeta_path = spath / "meta.json"
+            smeta = read_json(smeta_path)
             items: list[tuple[str, float]] = []
             counts = {"working": 0, "error": 0, "done": 0, "idle": 0}
             for gid in _numeric_ids(spath / "segments"):
@@ -646,11 +662,9 @@ def rebuild_transcripts(recording_id: str, session_id: str | None = None) -> str
                 new_text = text.rstrip() + ("\n" if text else "")
                 if not tfile.exists() or tfile.read_text(encoding="utf-8") != new_text:
                     write_text(tfile, new_text)
-                items.append((text, float(meta.get("gap_before_s") or 0.0) if len(items) else 0.0))
-            joined = join_segment_texts(items, gap)
+                items.append((text, pause_before(meta) if len(items) else 0.0))
+            joined = join_segment_texts(items, session_paragraph_gap(smeta, legacy_gap))
             write_text(spath / "transcript.txt", joined + ("\n" if joined else ""))
-            smeta_path = spath / "meta.json"
-            smeta = read_json(smeta_path)
             if smeta.get("counts") != counts:
                 smeta["counts"] = counts
                 write_json(smeta_path, smeta)

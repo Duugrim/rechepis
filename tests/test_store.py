@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from app import config, store
+from app.settings import normalize_config, slicing_from_preset
 
 from .synth import SR, pcm16, speech
 
@@ -190,3 +191,43 @@ def test_unsafe_ids_are_rejected():
     for bad in ("..", "../x", "a/b"):
         with pytest.raises((ValueError, FileNotFoundError)):
             store.recording_dir(bad)
+
+
+def test_paragraphs_follow_the_session_slicing_and_the_pause_before_speech():
+    rec = store.create_recording("Замечания")
+    cfg = config.load_config()
+    session = store.create_session(
+        rec["id"], slicing=slicing_from_preset("medium"), processing=cfg["processing"], targets=[], language="ru"
+    )
+    sid = session["id"]
+    # pauses of 12 s and 21 s; the dropped audio is shorter by the padding on both sides
+    cuts = [(0, 4, 0.0, 0.0), (16, 20, 11.5, 12.0), (41, 45, 19.5, 21.0)]
+    for i, (start, end, gap, pause) in enumerate(cuts):
+        meta = store.add_segment(rec["id"], sid, {**_cut(start, end, gap), "pause_before_s": pause}, processing=cfg["processing"])
+        store.set_transcript(rec["id"], sid, meta["id"], "gigaam", {"status": "done", "text": f"п{i}"}, rebuild=False)
+    store.rebuild_transcripts(rec["id"], sid)
+    assert store.get_recording(rec["id"])["transcript"].strip() == "п0 п1\n\nп2"
+
+
+def test_sessions_without_their_own_gap_keep_the_old_global_one():
+    rid, sid, ids = _session_with_segments()
+    store.update_session(rid, sid, slicing={"enabled": True})  # as saved before the gap moved into slicing
+    config.save_config({**config.load_config(), "paragraph_gap_s": 0.4})
+    for i, gid in enumerate(ids):
+        store.set_transcript(rid, sid, gid, "gigaam", {"status": "done", "text": f"g{i}"}, rebuild=False)
+    store.rebuild_transcripts(rid, sid)
+    assert store.get_recording(rid)["transcript"].strip() == "g0\n\ng1\n\ng2"
+
+
+def test_old_config_keeps_its_paragraph_gap_and_loses_the_length_limit():
+    old = {
+        "paragraph_gap_s": 2.5,
+        "slicing_preset": "balanced",
+        "slicing": {"min_len_s": 5.0, "target_len_s": 20.0, "max_len_s": 24.0, "pause_ms": 600, "hard_pause_ms": 1400},
+    }
+    cfg = normalize_config(old)
+    assert "max_len_s" not in cfg["slicing"]
+    assert cfg["slicing"]["paragraph_gap_s"] == 2.5
+    assert cfg["slicing_preset"] == "custom"
+    cfg = normalize_config({**old, "paragraph_gap_s": 1.5})
+    assert cfg["slicing_preset"] == "short"  # the old "long" preset is now "short"

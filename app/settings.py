@@ -18,21 +18,34 @@ PROVIDER_IDS = ("gigaam",)
 
 DEFAULT_SLICING: dict[str, Any] = {
     "enabled": True,
-    "min_len_s": 3.0,
-    "target_len_s": 12.0,
-    "max_len_s": 24.0,
-    "pause_ms": 450,
+    "min_len_s": 5.0,
+    "target_len_s": 20.0,
+    "pause_ms": 600,
     "hard_pause_ms": 1400,
     "pad_ms": 250,
     "sensitivity_db": 10.0,
     "pause_depth_db": 20.0,
+    "paragraph_gap_s": 1.5,
 }
+
+# Segments have no length limit: a cut is made only at a pause. GigaAM itself takes ~25 s per call, so the
+# provider splits a longer segment internally (see providers/gigaam.py), and the user never sees those pieces.
+#
+# "medium" and "long" are for running commentary (testing an app and saying what to fix): only a long
+# silence starts a new segment, a longer one a new paragraph.
+_ONLY_LONG_PAUSES = {"min_len_s": 0.5}
 
 # name -> (label, partial overrides over DEFAULT_SLICING)
 SLICING_PRESETS: dict[str, tuple[str, dict[str, Any]]] = {
-    "balanced": ("Сбалансированная", {}),
-    "short": ("Короткие фразы", {"min_len_s": 2.0, "target_len_s": 6.0, "max_len_s": 15.0, "pause_ms": 350}),
-    "long": ("Длинные куски", {"min_len_s": 5.0, "target_len_s": 20.0, "max_len_s": 24.0, "pause_ms": 600}),
+    "short": ("Короткие сегменты", {}),
+    "medium": (
+        "Средние · пауза 10 с",
+        {**_ONLY_LONG_PAUSES, "pause_ms": 10000, "hard_pause_ms": 10000, "paragraph_gap_s": 20.0},
+    ),
+    "long": (
+        "Длинные · пауза 20 с",
+        {**_ONLY_LONG_PAUSES, "pause_ms": 20000, "hard_pause_ms": 20000, "paragraph_gap_s": 40.0},
+    ),
     "off": ("Не резать (один сегмент)", {"enabled": False}),
 }
 
@@ -95,9 +108,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "language": "ru",
     "gigaam": DEFAULT_GIGAAM,
     "targets": ["gigaam"],
-    "paragraph_gap_s": 1.5,
+    "paragraph_gap_s": 1.5,  # legacy: sessions recorded before the gap moved into their slicing settings
     "slicing": DEFAULT_SLICING,
-    "slicing_preset": "balanced",
+    "slicing_preset": "short",
     "processing": DEFAULT_PROCESSING,
     "processing_preset": "standard",
     "mic": DEFAULT_MIC,
@@ -125,21 +138,21 @@ def _flag(value: Any, default: bool) -> bool:
 
 
 def normalize_slicing(raw: dict[str, Any] | None) -> dict[str, Any]:
+    # Unknown keys are dropped, among them ``max_len_s`` of settings saved before segments lost their limit.
     src = {**DEFAULT_SLICING, **(raw or {})}
-    max_len = _num(src["max_len_s"], DEFAULT_SLICING["max_len_s"], 5.0, 300.0)
-    target = _num(src["target_len_s"], DEFAULT_SLICING["target_len_s"], 2.0, max_len)
+    target = _num(src["target_len_s"], DEFAULT_SLICING["target_len_s"], 2.0, 600.0)
     min_len = _num(src["min_len_s"], DEFAULT_SLICING["min_len_s"], 0.5, target)
-    pause = _num(src["pause_ms"], DEFAULT_SLICING["pause_ms"], 100, 3000)
+    pause = _num(src["pause_ms"], DEFAULT_SLICING["pause_ms"], 100, 60000)
     return {
         "enabled": _flag(src["enabled"], True),
         "min_len_s": round(min_len, 2),
         "target_len_s": round(target, 2),
-        "max_len_s": round(max_len, 2),
         "pause_ms": int(pause),
-        "hard_pause_ms": int(_num(src["hard_pause_ms"], DEFAULT_SLICING["hard_pause_ms"], pause, 10000)),
+        "hard_pause_ms": int(_num(src["hard_pause_ms"], DEFAULT_SLICING["hard_pause_ms"], pause, 120000)),
         "pad_ms": int(_num(src["pad_ms"], DEFAULT_SLICING["pad_ms"], 0, 1000)),
         "sensitivity_db": round(_num(src["sensitivity_db"], DEFAULT_SLICING["sensitivity_db"], 3.0, 30.0), 1),
         "pause_depth_db": round(_num(src["pause_depth_db"], DEFAULT_SLICING["pause_depth_db"], 6.0, 40.0), 1),
+        "paragraph_gap_s": round(_num(src["paragraph_gap_s"], DEFAULT_SLICING["paragraph_gap_s"], 0.3, 300.0), 2),
     }
 
 
@@ -224,13 +237,20 @@ def normalize_mic(raw: dict[str, Any] | None) -> dict[str, Any]:
 def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     """Full, valid config from whatever is on disk (unknown keys are dropped)."""
     src = raw or {}
+    legacy_gap = round(_num(src.get("paragraph_gap_s"), DEFAULT_CONFIG["paragraph_gap_s"], 0.3, 30.0), 2)
+    slicing_src = dict(src.get("slicing") or {})
+    slicing_src.setdefault("paragraph_gap_s", legacy_gap)  # config saved before the gap became part of slicing
+    slicing = normalize_slicing(slicing_src)
+    preset = str(src.get("slicing_preset") or "")
+    if preset not in SLICING_PRESETS and preset != "custom":  # names of presets that no longer exist
+        preset = slicing_label(slicing)
     return {
         "language": (str(src.get("language") or "ru").strip() or "ru"),
         "gigaam": normalize_gigaam(src.get("gigaam")),
         "targets": normalize_targets(src.get("targets", DEFAULT_CONFIG["targets"])),
-        "paragraph_gap_s": round(_num(src.get("paragraph_gap_s"), DEFAULT_CONFIG["paragraph_gap_s"], 0.3, 30.0), 2),
-        "slicing": normalize_slicing(src.get("slicing")),
-        "slicing_preset": str(src.get("slicing_preset") or "balanced"),
+        "paragraph_gap_s": legacy_gap,
+        "slicing": slicing,
+        "slicing_preset": preset,
         "processing": normalize_processing(src.get("processing")),
         "processing_preset": str(src.get("processing_preset") or "standard"),
         "mic": normalize_mic(src.get("mic")),

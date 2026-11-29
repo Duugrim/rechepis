@@ -99,8 +99,11 @@ def test_cloud_endpoints_are_gone(client):
 
 
 def test_config_values_are_validated(client):
-    body = client.put("/api/config", json={"slicing": {"max_len_s": 999999, "min_len_s": -5}, "targets": ["gigaam", "bogus"]}).json()
-    assert body["config"]["slicing"]["max_len_s"] == 300
+    body = client.put(
+        "/api/config", json={"slicing": {"max_len_s": 30, "hard_pause_ms": 999999, "min_len_s": -5}, "targets": ["gigaam", "bogus"]}
+    ).json()
+    assert "max_len_s" not in body["config"]["slicing"]  # segments have no length limit any more
+    assert body["config"]["slicing"]["hard_pause_ms"] == 120000
     assert body["config"]["slicing"]["min_len_s"] == 0.5
     assert body["config"]["targets"] == ["gigaam"]
 
@@ -130,6 +133,21 @@ def test_live_session_is_cut_registered_and_transcribed(client):
     assert audio.status_code == 200 and audio.content[:4] == b"RIFF"
     peaks = client.get(f"/api/recordings/{rid}/sessions/{sid}/peaks?buckets=100").json()
     assert len(peaks["peaks"]) == 100
+
+
+def test_word_said_right_before_the_stop_is_transcribed(client):
+    rid = client.post("/api/recordings", json={"title": "Хвост"}).json()["id"]
+    parts = [("room", 1), ("speech", 3), ("room", 3), ("speech", 0.16), ("room", 0.4)]
+    _, done = record(client, rid, parts, targets=["gigaam"])
+
+    assert done["segment_count"] == 2
+    assert done["segments"][-1]["cut_reason"] == "end"
+
+    def tail_done():
+        segs = client.get(f"/api/recordings/{rid}").json()["sessions"][0]["segments"]
+        return segs if segs[-1]["state"] == "done" else None
+
+    assert wait_until(tail_done)[-1]["text"].startswith("гига")
 
 
 def test_archived_transcript_stays_readable_and_can_be_picked(client):

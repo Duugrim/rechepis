@@ -34,7 +34,7 @@ log = logging.getLogger("rechepis.gigaam")
 URL_DIR = "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM"
 MAX_CHUNK_S = 24.0
 CHUNK_SLICING = normalize_slicing(
-    {"min_len_s": 2.0, "target_len_s": 10.0, "max_len_s": MAX_CHUNK_S, "pause_ms": 300, "hard_pause_ms": 1000, "pad_ms": 200}
+    {"min_len_s": 2.0, "target_len_s": 10.0, "pause_ms": 300, "hard_pause_ms": 1000, "pad_ms": 200}
 )
 
 # md5 of the checkpoints, as published by the gigaam package (it refuses a file that does not match).
@@ -280,7 +280,7 @@ class GigaAMProvider(Provider):
         if len(x) <= MAX_CHUNK_S * SAMPLE_RATE:
             return self._infer_chunk(model, x), []
         pieces: list[dict[str, Any]] = []
-        for cut in cut_audio(x, CHUNK_SLICING):
+        for cut in cut_audio(x, CHUNK_SLICING, max_len_s=MAX_CHUNK_S):
             text = self._infer_chunk(model, x[cut.start : cut.end])
             if text:
                 pieces.append({"start": round(cut.start / SAMPLE_RATE, 3), "end": round(cut.end / SAMPLE_RATE, 3), "text": text})

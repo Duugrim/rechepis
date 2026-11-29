@@ -12,12 +12,12 @@ const SLICING_FIELDS = [
     hint: "Короче этого сегмент не делается — кроме случая, когда после него долгая пауза." },
   { key: "target_len_s", label: "Желаемая длина", unit: "с", min: 2, max: 60, step: 1,
     hint: "Набрав столько речи, программа режет на первой подходящей паузе. Чем короче — тем меньше контекста у модели." },
-  { key: "max_len_s", label: "Максимальная длина", unit: "с", min: 5, max: 120, step: 1,
-    hint: "Жёсткий предел. GigaAM принимает до 25 с за раз; более длинный сегмент модель режет внутри себя по паузам." },
-  { key: "pause_ms", label: "Пауза для разреза", unit: "мс", min: 100, max: 2000, step: 50,
+  { key: "pause_ms", label: "Пауза для разреза", unit: "с", min: 0.1, max: 60, step: 0.1, scale: 0.001, digits: 1,
     hint: "Какой провал в речи считается паузой, когда сегмент уже достаточно длинный." },
-  { key: "hard_pause_ms", label: "Долгая пауза (конец мысли)", unit: "мс", min: 500, max: 6000, step: 100,
+  { key: "hard_pause_ms", label: "Долгая пауза (новый сегмент)", unit: "с", min: 0.5, max: 60, step: 0.1, scale: 0.001, digits: 1,
     hint: "Такая пауза завершает сегмент всегда. Тишина длиннее выбрасывается — модели не подсовывается молчание." },
+  { key: "paragraph_gap_s", label: "Пауза для нового абзаца", unit: "с", min: 0.5, max: 120, step: 0.5,
+    hint: "Сегменты, между которыми тишина короче, склеиваются в один абзац; длиннее — разделяются пустой строкой." },
   { key: "pad_ms", label: "Запас по краям сегмента", unit: "мс", min: 0, max: 800, step: 50,
     hint: "Сколько тишины оставить до и после речи, чтобы не обрезать слова." },
   { key: "sensitivity_db", label: "Чувствительность к речи", unit: "дБ над шумом", min: 3, max: 25, step: 1,
@@ -39,7 +39,8 @@ const PROCESSING_FIELDS = [
     hint: "Тихие записи не раздуваются сверх этого — иначе вместе с речью растёт шум." },
 ];
 
-const fieldValue = (def, v) => (def.type === "check" ? "" : `${def.scale ? Math.round(v * def.scale) : v} ${def.unit}`);
+const shownValue = (def, v) => (def.scale ? +(v * def.scale).toFixed(def.digits ?? 0) : v);
+const fieldValue = (def, v) => (def.type === "check" ? "" : `${shownValue(def, v)} ${def.unit}`);
 
 function fieldsHtml(defs, values, ns) {
   return defs
@@ -48,7 +49,7 @@ function fieldsHtml(defs, values, ns) {
       if (d.type === "check") {
         return `<div class="field"><label class="check" style="color:var(--ink)"><input type="checkbox" data-ns="${ns}" data-key="${d.key}" ${v ? "checked" : ""}> ${esc(d.label)}</label><div class="sub">${esc(d.hint)}</div></div>`;
       }
-      const shown = d.scale ? Math.round(v * d.scale) : v;
+      const shown = shownValue(d, v);
       return `<div class="field"><label class="lbl"><span>${esc(d.label)}</span><span class="val" data-val="${ns}.${d.key}">${esc(fieldValue(d, v))}</span></label>
         <input type="range" data-ns="${ns}" data-key="${d.key}" min="${d.min}" max="${d.max}" step="${d.step}" value="${shown}">
         <div class="sub">${esc(d.hint)}</div></div>`;
@@ -60,7 +61,7 @@ function readField(input, defs) {
   const def = defs.find((d) => d.key === input.dataset.key);
   if (def.type === "check") return input.checked;
   const n = Number(input.value);
-  return def.scale ? n / def.scale : n;
+  return def.scale ? +(n / def.scale).toFixed(6) : n;
 }
 
 const samePreset = (a, b) => Object.keys(a).every((k) => a[k] === b[k]);
@@ -199,7 +200,7 @@ function presetChips(kind) {
 function slicingTab() {
   const s = state.config.slicing;
   return `<div class="card"><div class="card-head"><h3>Как режется сессия</h3></div>
-    <div class="explain">Пока вы говорите, программа следит за громкостью. Как только набралась <b>желаемая длина</b> и случилась <b>пауза</b> — сегмент закрывается и сразу уходит на расшифровку. Долгая тишина между фразами выбрасывается. Это значения для <b>новых</b> сессий; готовую сессию можно пересобрать с другими значениями кнопкой «Пересобрать…».</div>
+    <div class="explain">Пока вы говорите, программа следит за громкостью. Сегмент режется <b>только на паузе</b> — предела длины нет, длинный кусок модель разберёт сама. <b>Короткие сегменты</b> — для диктовки: разрез после ~1,4 с тишины (или после 0,6 с, если набралось 20 с речи). <b>Средние</b> и <b>длинные</b> — для сопроводительных записей (тестируете и наговариваете замечания): новый сегмент только после 10 / 20 с тишины, новый абзац — после 20 / 40 с. Долгая тишина между фразами выбрасывается. Это значения для <b>новых</b> сессий; готовую сессию можно пересобрать с другими значениями кнопкой «Пересобрать…».</div>
     ${presetChips("slicing")}</div>
     <div class="card"><div class="fields">${fieldsHtml(SLICING_FIELDS, s, "slicing")}</div></div>`;
 }
@@ -232,11 +233,7 @@ function micTab() {
 
 function generalTab() {
   const cfg = state.config;
-  return `<div class="card"><div class="card-head"><h3>Текст</h3></div>
-    <div class="field"><label class="lbl"><span>Пауза, с которой начинается новый абзац</span><span class="val" data-val="gap">${cfg.paragraph_gap_s} с</span></label>
-      <input type="range" data-act="gap" min="0.5" max="8" step="0.1" value="${cfg.paragraph_gap_s}">
-      <div class="sub">Сегменты, между которыми тишина короче, склеиваются в один абзац; длиннее — разделяются пустой строкой.</div></div></div>
-    <div class="card"><div class="card-head"><h3>Файлы</h3></div>
+  return `<div class="card"><div class="card-head"><h3>Файлы</h3></div>
     <div class="explain">Записи лежат в <span class="mono">${esc(cfg.recordings_dir)}</span>, модели — в <span class="mono">${esc(cfg.models_dir)}</span>.</div></div>`;
 }
 
@@ -274,9 +271,6 @@ drawer.addEventListener("input", (event) => {
     const kind = el.dataset.ns;
     const name = matchingPreset(state.presets[kind], state.config[kind]);
     saveSoon({ [kind]: { [el.dataset.key]: value }, [`${kind}_preset`]: name });
-  } else if (el.dataset.act === "gap") {
-    drawer.querySelector('[data-val="gap"]').textContent = `${el.value} с`;
-    saveSoon({ paragraph_gap_s: Number(el.value) });
   }
 });
 

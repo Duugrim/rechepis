@@ -104,7 +104,7 @@ export function renderRecorder() {
   fillPresetSelect(els.processingPreset, state.presets.processing, cfg.processing_preset, live);
   const s = cfg.slicing;
   els.slicingHint.textContent = s.enabled
-    ? `сегмент ${s.target_len_s}–${s.max_len_s} с · пауза ${(s.pause_ms / 1000).toFixed(2)} с`
+    ? `новый сегмент после ${+(s.hard_pause_ms / 1000).toFixed(1)} с тишины · абзац после ${+s.paragraph_gap_s.toFixed(1)} с`
     : "вся сессия одним куском";
   const p = cfg.processing;
   els.processingHint.textContent =
@@ -299,6 +299,19 @@ $("copyBtn").addEventListener("click", async () => {
 });
 
 $("folderBtn").addEventListener("click", () => guard(() => api(`/recordings/${enc(state.recId)}/open`, { method: "POST" })));
+$("pathBtn").addEventListener("click", () => copyPath(transcriptPath()));
+
+// Full path of transcript.txt (the recording's, or one session's), as the server sees it.
+function transcriptPath(sid) {
+  const root = state.rec?.path || "";
+  const sep = root.includes("\\") ? "\\" : "/";
+  return [root, ...(sid ? ["sessions", sid] : []), "transcript.txt"].join(sep);
+}
+
+async function copyPath(path) {
+  const ok = await copyText(path);
+  setStatus(ok ? `Путь скопирован: ${path}` : "Не удалось скопировать", ok ? "ok" : "error", null, 3000);
+}
 
 /* =============================== transcript =============================== */
 
@@ -322,14 +335,15 @@ function shownTranscript() {
   const rec = state.rec;
   if (!rec) return "";
   if (state.view === "auto") return rec.transcript.trim();
-  const gap = state.config.paragraph_gap_s;
   const parts = rec.sessions.map((s) => {
+    // Same rule as store.rebuild_transcripts: the session's own gap, the speaker's pause before the segment.
+    const gap = s.slicing?.paragraph_gap_s ?? state.config.paragraph_gap_s;
     let out = "";
     s.segments.forEach((g, i) => {
       const own = ownTranscript(g, state.view);
       const text = (own?.status === "done" ? own.text : g.text || "").trim();
       if (!text) return;
-      if (out) out += (i > 0 && (g.gap_before_s || 0) >= gap ? "\n\n" : " ");
+      if (out) out += (i > 0 && (g.pause_before_s ?? g.gap_before_s ?? 0) >= gap ? "\n\n" : " ");
       out += text;
     });
     return out;
@@ -475,6 +489,7 @@ function sessionHeadHtml(s) {
       <button type="button" class="btn ghost sm" data-act="bar" ${busy ? "disabled" : ""}>Отправить на расшифровку ▾</button>
       <button type="button" class="btn ghost sm" data-act="resegment" ${busy ? "disabled" : ""}>Пересобрать…</button>
       <button type="button" class="btn ghost sm" data-act="folder">Папка</button>
+      <button type="button" class="btn ghost sm" data-act="path" title="Скопировать путь к transcript.txt этой сессии">Путь</button>
     </span>`;
 }
 
@@ -705,6 +720,7 @@ els.sessions.addEventListener("click", (event) => {
 
   const act = target?.dataset.act;
   if (act === "folder") return void guard(() => api(`/recordings/${enc(state.recId)}/sessions/${enc(sid)}/open`, { method: "POST" }));
+  if (act === "path") return void copyPath(transcriptPath(sid));
   if (act === "resegment") return emit("open-resegment", sid);
   if (act === "bar") {
     const cfg = state.config;
